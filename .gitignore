@@ -1,2 +1,5 @@
-.history
+.history/
 *.pyc
+*.egg-info
+.venv/
+uv.lock

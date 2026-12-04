@@ -6,7 +6,7 @@ Mirrors a subset of `rsync -a`:
   - recursive
   - preserves mode / uid / gid / mtime
   - handles regular files, directories, symlinks (no special files, no hardlinks)
-  - parallel scan AND parallel copy
+  - parallel scan AND parallel threaded copy (files >128 MiB copied in parallel 128 MiB chunks)
   - optional --delete (extraneous files on the destination side)
 
 Usage:
@@ -14,7 +14,10 @@ Usage:
 
 Options:
     --delete            Remove paths in DST that don't exist in SRC.
-    --jobs N            Scan threads and copy processes (default: 16).
+    --jobs N            Worker threads for scan and copy (default: 16).
+    --chunked-copy / --no-chunked-copy
+                        Enable or disable parallel 128 MiB chunked copy for
+                        large files (default: enabled).
     --mtime-tolerance-ms N
                         Mtime tolerance in milliseconds (default: 0, exact match).
     --dry-run           Show planned operations without touching disk.
@@ -32,6 +35,7 @@ Notes:
 from __future__ import annotations
 
 import argparse
+import errno
 import glob
 import os
 import re
@@ -40,47 +44,37 @@ import stat
 import sys
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
-from dataclasses import dataclass
-from typing import Callable, Optional
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 
-# ---------- exclude matcher ----------
+CHUNK_SIZE = 128 * 1024 * 1024  # 128 MiB
+_IO_BUF_SIZE = 1024 * 1024  # 1 MiB fallback buffer for pread/pwrite
 
 ExcludeMatcher = Callable[[str, bool], bool]  # (relpath, is_dir) -> bool
 
 
-def compile_excludes(patterns: list[str]) -> Optional[ExcludeMatcher]:
-    if not patterns:
-        return None
+def compile_excludes(patterns: list[str]) -> ExcludeMatcher | None:
     compiled: list[tuple[bool, bool, re.Pattern[str]]] = []  # (dir_only, basename_only, rx)
     for raw in patterns:
         p = raw.strip()
         if not p or p.startswith('#'):
             continue
         dir_only = p.endswith('/')
-        if dir_only:
-            p = p[:-1]
+        p = p.removesuffix('/')
         anchored = p.startswith('/')
-        if anchored:
-            p = p[1:]
+        p = p.removeprefix('/')
         basename_only = ('/' not in p) and not anchored
         rx = re.compile(glob.translate(p, recursive=True, include_hidden=True, seps='/'))
         compiled.append((dir_only, basename_only, rx))
+    if not compiled:
+        return None
 
     def match(rel: str, is_dir: bool) -> bool:
         base = rel.rsplit('/', 1)[-1]
-        for dir_only, basename_only, rx in compiled:
-            if dir_only and not is_dir:
-                continue
-            target = base if basename_only else rel
-            if rx.fullmatch(target) is not None:
-                return True
-        return False
+        return any((not dir_only or is_dir) and rx.fullmatch(base if basename_only else rel) is not None for dir_only, basename_only, rx in compiled)
 
     return match
-
-
-# ---------- entry & scan ----------
 
 
 @dataclass(slots=True)
@@ -91,16 +85,31 @@ class Entry:
     mode: int
     uid: int
     gid: int
-    link_target: Optional[str] = None
+    link_target: str | None = None
 
 
-def _make_entry(st: os.stat_result, abs_path: str) -> Optional[Entry]:
+@dataclass
+class Stats:
+    dirs_created: int = 0
+    files_copied: int = 0
+    bytes_copied: int = 0
+    links_created: int = 0
+    metaonly: int = 0
+    deleted: int = 0
+    errors: list[str] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def err(self, msg: str) -> None:
+        with self.lock:
+            self.errors.append(msg)
+
+
+def _make_entry(st: os.stat_result, abs_path: str) -> Entry | None:
     mode = st.st_mode
     if stat.S_ISDIR(mode):
         return Entry('dir', 0, st.st_mtime_ns, mode, st.st_uid, st.st_gid)
     if stat.S_ISLNK(mode):
-        target = os.readlink(abs_path)
-        return Entry('symlink', st.st_size, st.st_mtime_ns, mode, st.st_uid, st.st_gid, target)
+        return Entry('symlink', st.st_size, st.st_mtime_ns, mode, st.st_uid, st.st_gid, os.readlink(abs_path))
     if stat.S_ISREG(mode):
         return Entry('file', st.st_size, st.st_mtime_ns, mode, st.st_uid, st.st_gid)
     return None  # skip sockets, FIFOs, devices
@@ -110,8 +119,8 @@ def scan_tree(
     root: str,
     workers: int,
     stats: Stats,
-    exclude: Optional[ExcludeMatcher] = None,
-    on_entry: Optional[Callable[[str, Entry], None]] = None,
+    exclude: ExcludeMatcher | None = None,
+    on_entry: Callable[[str, Entry], None] | None = None,
 ) -> dict[str, Entry]:
     """Scan directories in parallel; invoke on_entry before scanning each child directory."""
     try:
@@ -125,20 +134,20 @@ def scan_tree(
 
     def scan_dir(rel: str) -> dict[str, Entry]:
         local: dict[str, Entry] = {}
-        with os.scandir(os.path.join(root, rel)) as it:
+        with os.scandir(os.path.join(root, rel) if rel else root) as it:
             for de in it:
                 child_rel = f"{rel}/{de.name}" if rel else de.name
                 try:
                     st = de.stat(follow_symlinks=False)
                     if exclude is not None and exclude(child_rel, stat.S_ISDIR(st.st_mode)):
                         continue
-                    entry = _make_entry(st, os.path.join(root, child_rel))
+                    entry = _make_entry(st, de.path)
                     if entry is None:
                         stats.err(f"scan {root}: unsupported file type, skipped: {child_rel}")
                         continue
                     local[child_rel] = entry
                 except OSError as ex:
-                    stats.err(f"scan {os.path.join(root, child_rel)}: {ex}")
+                    stats.err(f"scan {de.path}: {ex}")
         return local
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='scan') as pool:
@@ -150,7 +159,7 @@ def scan_tree(
                 try:
                     entries = future.result()
                 except Exception as ex:
-                    stats.err(f"scan {os.path.join(root, rel)}: {ex}")
+                    stats.err(f"scan {os.path.join(root, rel) if rel else root}: {ex}")
                     continue
                 result.update(entries)
                 for child_rel, entry in entries.items():
@@ -161,121 +170,75 @@ def scan_tree(
     return result
 
 
-# ---------- execute ----------
-
-
-class Stats:
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.dirs_created = 0
-        self.files_copied = 0
-        self.bytes_copied = 0
-        self.links_created = 0
-        self.metaonly = 0
-        self.deleted = 0
-        self.errors: list[str] = []
-
-    def err(self, msg: str) -> None:
-        with self.lock:
-            self.errors.append(msg)
-
-
-def _apply_meta(path: str, e: Entry, follow_symlinks: bool) -> list[str]:
-    errors: list[str] = []
+def _apply_meta(path: str, e: Entry, follow_symlinks: bool, stats: Stats) -> None:
     try:
         os.chown(path, e.uid, e.gid, follow_symlinks=follow_symlinks)
     except PermissionError:
         pass  # need root for uid; ignore quietly to avoid log spam
     except OSError as ex:
-        errors.append(f"chown {path}: {ex}")
+        stats.err(f"chown {path}: {ex}")
 
-    if not (follow_symlinks is False and stat.S_ISLNK(e.mode)):
-        # Linux symlinks have no meaningful permission bits; skip chmod on them
+    if follow_symlinks or not stat.S_ISLNK(e.mode):
         try:
             os.chmod(path, stat.S_IMODE(e.mode), follow_symlinks=follow_symlinks)
         except OSError as ex:
-            errors.append(f"chmod {path}: {ex}")
+            stats.err(f"chmod {path}: {ex}")
 
     try:
         os.utime(path, ns=(e.mtime_ns, e.mtime_ns), follow_symlinks=follow_symlinks)
     except OSError as ex:
-        errors.append(f"utime {path}: {ex}")
-
-    return errors
+        stats.err(f"utime {path}: {ex}")
 
 
-@dataclass(slots=True)
-class CopyOutcome:
-    message: str = ''
-    files_copied: int = 0
-    bytes_copied: int = 0
-    links_created: int = 0
-    metaonly: int = 0
-    errors: tuple[str, ...] = ()
-
-
-def copy_entry(
-    src: str,
-    dst: str,
-    rel: str,
-    entry: Entry,
-    tolerance_ns: int,
-    dry_run: bool,
-) -> CopyOutcome:
-    """Copy or refresh one entry. Runs in a process-pool worker, so it reports
-    logs and counters instead of touching shared state."""
+def _copy_chunk(src_path: str, dst_path: str, offset: int, length: int) -> int:
+    """Copy [offset, offset + length) from src_path to dst_path; return bytes copied."""
+    copied = 0
+    use_cfr = hasattr(os, 'copy_file_range')
+    src_fd = os.open(src_path, os.O_RDONLY)
     try:
-        dst_path = os.path.join(dst, rel)
-        is_file = entry.kind == 'file'
+        dst_fd = os.open(dst_path, os.O_WRONLY)
         try:
-            dst_st = os.lstat(dst_path)
-        except (FileNotFoundError, NotADirectoryError):
-            dst_st = None
-        unchanged = False
-        if dst_st is not None:
-            if stat.S_ISDIR(dst_st.st_mode):
-                return CopyOutcome(errors=(f"type collision (src={entry.kind}, dst=dir), skipped: {rel}",))
-            if is_file and stat.S_ISREG(dst_st.st_mode):
-                delta_ns = abs(entry.mtime_ns - dst_st.st_mtime_ns)
-                unchanged = entry.size == dst_st.st_size and (delta_ns == 0 or delta_ns < tolerance_ns)
-            elif not is_file and stat.S_ISLNK(dst_st.st_mode):
-                unchanged = os.readlink(dst_path) == entry.link_target
-            if unchanged:
-                if (entry.mode, entry.uid, entry.gid) == (dst_st.st_mode, dst_st.st_uid, dst_st.st_gid):
-                    return CopyOutcome()
-                if dry_run:
-                    return CopyOutcome(message=f"meta    {rel}")
-                meta_errors = _apply_meta(dst_path, entry, follow_symlinks=is_file)
-                return CopyOutcome(message=f"meta    {rel}", metaonly=1, errors=tuple(meta_errors))
-        message = f"copy    {rel}  ({entry.size} bytes)" if is_file else f"symlink {rel} -> {entry.link_target}"
-        if dry_run:
-            return CopyOutcome(message=message)
-        # All mutations, including removal of a destination symlink, follow the dry-run check.
-        if dst_st is not None and (not is_file or not stat.S_ISREG(dst_st.st_mode)):
-            os.unlink(dst_path)
-        if is_file:
-            shutil.copyfile(os.path.join(src, rel), dst_path)
-            copied_size = os.path.getsize(dst_path)
-            meta_errors = _apply_meta(dst_path, entry, follow_symlinks=True)
-            return CopyOutcome(message=message, files_copied=1, bytes_copied=copied_size, errors=tuple(meta_errors))
-        os.symlink(entry.link_target, dst_path)
-        meta_errors = _apply_meta(dst_path, entry, follow_symlinks=False)
-        return CopyOutcome(message=message, links_created=1, errors=tuple(meta_errors))
-    except Exception as ex:
-        return CopyOutcome(errors=(f"{entry.kind} {rel}: {ex}",))
+            while copied < length:
+                pos, rem = offset + copied, length - copied
+                if use_cfr:
+                    try:
+                        n = os.copy_file_range(src_fd, dst_fd, rem, offset_src=pos, offset_dst=pos)
+                    except OSError as ex:
+                        if ex.errno not in (errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                            raise
+                        use_cfr = False
+                        continue
+                    if n == 0:
+                        break
+                    copied += n
+                else:
+                    buf = os.pread(src_fd, min(rem, _IO_BUF_SIZE), pos)
+                    if not buf:
+                        break
+                    view = memoryview(buf)
+                    while view:
+                        n = os.pwrite(dst_fd, view, pos)
+                        pos += n
+                        copied += n
+                        view = view[n:]
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+    return copied
 
 
 def sync_pipeline(
     src: str,
     dst: str,
     workers: int,
-    exclude: Optional[ExcludeMatcher],
+    exclude: ExcludeMatcher | None,
     delete: bool,
     dry_run: bool,
     verbose: bool,
     quiet: bool,
     mtime_tolerance_ms: int = 0,
+    chunked_copy: bool = True,
 ) -> tuple[Stats, int, int]:
     """Scan both trees concurrently, copy as entries arrive, then delete and restore metadata."""
     stats = Stats()
@@ -283,7 +246,8 @@ def sync_pipeline(
 
     def log(msg: str) -> None:
         if (verbose or dry_run) and not quiet:
-            print(msg)
+            with stats.lock:
+                print(msg)
 
     def ensure_dir(rel: str, entry: Entry) -> None:
         target = os.path.join(dst, rel)
@@ -291,9 +255,7 @@ def sync_pipeline(
             log(f"mkdir   {rel}/")
             return
         try:
-            mode = stat.S_IMODE(entry.mode)
-            os.mkdir(target, mode=mode)
-            os.chmod(target, mode)
+            os.mkdir(target, stat.S_IMODE(entry.mode) | 0o700)
             with stats.lock:
                 stats.dirs_created += 1
             log(f"mkdir   {rel}/")
@@ -302,38 +264,131 @@ def sync_pipeline(
         except OSError as ex:
             stats.err(f"mkdir {rel}: {ex}")
 
-    def record_copy(future, rel: str, entry: Entry) -> None:
-        # Runs in the parent process; worker exceptions surface via future.result().
-        try:
-            outcome = future.result()
-        except Exception as ex:
-            stats.err(f"{entry.kind} {rel}: {ex}")
-            return
-        if outcome.message:
-            log(outcome.message)
+    def finish_file(dst_path: str, entry: Entry, copied_size: int) -> None:
         with stats.lock:
-            stats.files_copied += outcome.files_copied
-            stats.bytes_copied += outcome.bytes_copied
-            stats.links_created += outcome.links_created
-            stats.metaonly += outcome.metaonly
-        for error in outcome.errors:
-            stats.err(error)
+            stats.files_copied += 1
+            stats.bytes_copied += copied_size
+        _apply_meta(dst_path, entry, follow_symlinks=True, stats=stats)
 
-    with ProcessPoolExecutor(max_workers=workers) as copy_pool:
+    pending = 0
+    done = threading.Condition()
+
+    def dec_pending() -> None:
+        nonlocal pending
+        with done:
+            pending -= 1
+            if pending == 0:
+                done.notify_all()
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='copy') as copy_pool:
+
+        def submit_copy(fn: Callable[..., None], *args: object) -> None:
+            nonlocal pending
+            with done:
+                pending += 1
+            try:
+                copy_pool.submit(fn, *args).add_done_callback(lambda _: dec_pending())
+            except BaseException:
+                dec_pending()
+                raise
+
+        def copy_file_chunked(src_path: str, dst_path: str, rel: str, entry: Entry, size: int) -> None:
+            os.close(os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666))
+            offsets = range(CHUNK_SIZE, size, CHUNK_SIZE)
+            lock, remaining, copied, failed = threading.Lock(), len(offsets) + 1, 0, False
+
+            def run_chunk(offset: int, length: int) -> None:
+                nonlocal remaining, copied, failed
+                err: Exception | None = None
+                n = 0
+                if not failed:
+                    try:
+                        n = _copy_chunk(src_path, dst_path, offset, length)
+                    except Exception as ex:
+                        err = ex
+                with lock:
+                    if err is not None:
+                        if not failed:
+                            failed = True
+                            stats.err(f"file {rel}: {err}")
+                    else:
+                        copied += n
+                    remaining -= 1
+                    done_ok = remaining == 0 and not failed
+                    total = copied
+                if done_ok:
+                    finish_file(dst_path, entry, total)
+
+            for offset in offsets:
+                submit_copy(run_chunk, offset, min(CHUNK_SIZE, size - offset))
+            run_chunk(0, CHUNK_SIZE)
+
+        def copy_entry(rel: str, entry: Entry) -> None:
+            try:
+                dst_path = os.path.join(dst, rel)
+                is_file = entry.kind == 'file'
+                try:
+                    dst_st = os.lstat(dst_path)
+                except (FileNotFoundError, NotADirectoryError):
+                    dst_st = None
+                unchanged = False
+                if dst_st is not None:
+                    if stat.S_ISDIR(dst_st.st_mode):
+                        stats.err(f"type collision (src={entry.kind}, dst=dir), skipped: {rel}")
+                        return
+                    if is_file and stat.S_ISREG(dst_st.st_mode):
+                        delta_ns = abs(entry.mtime_ns - dst_st.st_mtime_ns)
+                        unchanged = entry.size == dst_st.st_size and (delta_ns == 0 or delta_ns < tolerance_ns)
+                    elif not is_file and stat.S_ISLNK(dst_st.st_mode):
+                        unchanged = os.readlink(dst_path) == entry.link_target
+                    if unchanged:
+                        if (entry.mode, entry.uid, entry.gid) == (dst_st.st_mode, dst_st.st_uid, dst_st.st_gid):
+                            return
+                        log(f"meta    {rel}")
+                        if not dry_run:
+                            _apply_meta(dst_path, entry, follow_symlinks=is_file, stats=stats)
+                            with stats.lock:
+                                stats.metaonly += 1
+                        return
+                log(f"copy    {rel}  ({entry.size} bytes)" if is_file else f"symlink {rel} -> {entry.link_target}")
+                if dry_run:
+                    return
+                if dst_st is not None and (not is_file or not stat.S_ISREG(dst_st.st_mode)):
+                    os.unlink(dst_path)
+                if is_file:
+                    src_path = os.path.join(src, rel)
+                    if chunked_copy and entry.size > CHUNK_SIZE:
+                        with open(src_path, 'rb') as f:
+                            size = os.fstat(f.fileno()).st_size
+                        if size > CHUNK_SIZE:
+                            copy_file_chunked(src_path, dst_path, rel, entry, size)
+                            return
+                    shutil.copyfile(src_path, dst_path)
+                    finish_file(dst_path, entry, os.path.getsize(dst_path))
+                else:
+                    assert entry.link_target is not None
+                    os.symlink(entry.link_target, dst_path)
+                    with stats.lock:
+                        stats.links_created += 1
+                    _apply_meta(dst_path, entry, follow_symlinks=False, stats=stats)
+            except Exception as ex:
+                stats.err(f"{entry.kind} {rel}: {ex}")
 
         def on_entry(rel: str, entry: Entry) -> None:
             if entry.kind == 'dir':
                 ensure_dir(rel, entry)
             else:
-                future = copy_pool.submit(copy_entry, src, dst, rel, entry, tolerance_ns, dry_run)
-                future.add_done_callback(lambda f, rel=rel, entry=entry: record_copy(f, rel, entry))
+                submit_copy(copy_entry, rel, entry)
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix='scan-dst') as dst_pool:
-            dst_future = (dst_pool.submit(scan_tree, dst, workers, stats, exclude) if delete and os.path.isdir(dst) else None)
+            dst_future = dst_pool.submit(scan_tree, dst, workers, stats, exclude) if delete and os.path.isdir(dst) else None
             src_map = scan_tree(src, workers, stats, exclude, on_entry)
             dst_map = dst_future.result() if dst_future is not None else {}
 
-    # A partial source scan cannot establish absence. Any scan/copy error blocks deletion.
+        # Wait for all file and chunk tasks while copy_pool can still accept chunk submissions.
+        with done:
+            done.wait_for(lambda: pending == 0)
+
     if delete and stats.errors:
         stats.err("delete skipped because scanning or copying failed")
     elif delete:
@@ -345,10 +400,7 @@ def sync_pipeline(
             if dry_run:
                 continue
             try:
-                if entry.kind == 'dir':
-                    os.rmdir(target)
-                else:
-                    os.unlink(target)
+                (os.rmdir if entry.kind == 'dir' else os.unlink)(target)
                 stats.deleted += 1
             except OSError as ex:
                 stats.err(f"delete {rel}: {ex}")
@@ -360,21 +412,18 @@ def sync_pipeline(
         if dry_run:
             log(f"dirmeta {rel or '.'}/")
         else:
-            for error in _apply_meta(os.path.join(dst, rel), entry, follow_symlinks=True):
-                stats.err(error)
+            _apply_meta(os.path.join(dst, rel), entry, follow_symlinks=True, stats=stats)
 
     return stats, len(src_map), len(dst_map)
 
 
-# ---------- main ----------
-
-
 def human_bytes(n: int) -> str:
+    value = float(n)
     for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
-        if n < 1024:
-            return f"{n:.1f} {unit}" if unit != 'B' else f"{n} B"
-        n /= 1024  # type: ignore[assignment]
-    return f"{n:.1f} PiB"
+        if value < 1024:
+            return f"{n} B" if unit == 'B' else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} PiB"
 
 
 def main() -> int:
@@ -384,7 +433,8 @@ def main() -> int:
     ap.add_argument('--delete', action='store_true', help='remove dst paths missing in src')
     ap.add_argument('--exclude', action='append', default=[], metavar='PATTERN', help='exclude paths matching PATTERN (rsync-like; repeatable)')
     ap.add_argument('--exclude-from', metavar='FILE', help='read exclude patterns from FILE (one per line; # comments OK)')
-    ap.add_argument('--jobs', '-j', type=int, default=16, help='scan threads / copy processes (default 16)')
+    ap.add_argument('--jobs', '-j', type=int, default=16, help='worker threads (default 16)')
+    ap.add_argument('--chunked-copy', action=argparse.BooleanOptionalAction, default=True, help='parallel 128 MiB chunked copy for large files (default: enabled)')
     ap.add_argument('--mtime-tolerance-ms', type=int, default=0, metavar='N', help='mtime tolerance in milliseconds; positive limits are exclusive (default 0: exact match)')
     ap.add_argument('--dry-run', '-n', action='store_true')
     ap.add_argument('--verbose', '-v', action='store_true')
@@ -395,7 +445,7 @@ def main() -> int:
     if args.mtime_tolerance_ms < 0:
         ap.error('--mtime-tolerance-ms must be non-negative')
 
-    exclude_patterns: list[str] = list(args.exclude)
+    exclude_patterns = list(args.exclude)
     if args.exclude_from:
         try:
             with open(args.exclude_from, encoding='utf-8') as f:
@@ -405,14 +455,13 @@ def main() -> int:
             return 2
     exclude_match = compile_excludes(exclude_patterns)
 
-    src = os.path.abspath(args.src.rstrip('/') or args.src)
-    dst = os.path.abspath(args.dst.rstrip('/') or args.dst)
+    src = os.path.abspath(args.src)
+    dst = os.path.abspath(args.dst)
 
     if not os.path.isdir(src):
         print(f"lsync: source is not a directory: {src}", file=sys.stderr)
         return 2
 
-    # Create dst root if missing (mirrors rsync behaviour when src has trailing /)
     if not os.path.exists(dst):
         if not args.dry_run:
             os.makedirs(dst, exist_ok=True)
@@ -432,6 +481,7 @@ def main() -> int:
         verbose=args.verbose,
         quiet=args.quiet,
         mtime_tolerance_ms=args.mtime_tolerance_ms,
+        chunked_copy=args.chunked_copy,
     )
     elapsed = time.monotonic() - t0
 

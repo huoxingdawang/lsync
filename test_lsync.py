@@ -1,13 +1,13 @@
 import contextlib
+import errno
 import io
-import multiprocessing
 import os
 import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
-import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,13 +25,10 @@ class SyncTests(unittest.TestCase):
         self.src.mkdir()
         self.dst.mkdir()
 
-    def run_sync(self, *options, dst=None):
+    def run_sync(self, *options, dst=None, jobs=2):
         stdout, stderr = io.StringIO(), io.StringIO()
-        argv = ['lsync', str(self.src), str(dst or self.dst), '--jobs', '2', *options]
-        with patch.object(sys, 'argv', argv), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
-                warnings.catch_warnings():
-            # Copy workers are forked from a process that has scan threads.
-            warnings.filterwarnings('ignore', message=r'This process .* is multi-threaded', category=DeprecationWarning)
+        argv = ['lsync', str(self.src), str(dst or self.dst), '--jobs', str(jobs), *options]
+        with patch.object(sys, 'argv', argv), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = lsync.main()
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -218,11 +215,11 @@ class SyncTests(unittest.TestCase):
     def test_copy_runs_before_source_scan_finishes(self):
         (self.src / 'file').write_text('data')
         (self.src / 'sub').mkdir()
-        copied = multiprocessing.Event()
+        copied = threading.Event()
         real_scandir, real_copyfile = os.scandir, lsync.shutil.copyfile
 
         def wait_for_copy(path):
-            if Path(path) == self.src / 'sub' and not copied.wait(timeout=10):
+            if Path(path) == self.src / 'sub' and not copied.wait(timeout=5):
                 raise RuntimeError('copy waited for the entire source scan')
             return real_scandir(path)
 
@@ -243,6 +240,158 @@ class SyncTests(unittest.TestCase):
                 self.run_sync(*options)
             self.assertEqual(caught.exception.code, 2)
         self.assertEqual(list(self.dst.iterdir()), [])
+
+    def test_large_file_chunked_copy_integrity_truncation_and_repeat(self):
+        chunk_size = 1024
+        payload = bytes((i * 31 + 7) % 256 for i in range(chunk_size * 3 + 333))
+        src_file = self.src / 'big.bin'
+        src_file.write_bytes(payload)
+        src_file.chmod(0o640)
+        timestamp = 1_700_000_000_123_456_789
+        os.utime(src_file, ns=(timestamp, timestamp))
+        # Pre-populate a larger destination file to verify truncation.
+        (self.dst / 'big.bin').write_bytes(b'x' * (len(payload) + 2048))
+
+        with patch.object(lsync, 'CHUNK_SIZE', chunk_size):
+            code, output, errors = self.run_sync(jobs=4)
+        self.assertEqual((code, errors), (0, ''))
+        dst_file = self.dst / 'big.bin'
+        self.assertEqual(dst_file.read_bytes(), payload)
+        self.assertEqual(stat.S_IMODE(dst_file.stat().st_mode), 0o640)
+        self.assertEqual(dst_file.stat().st_mtime_ns, timestamp)
+        self.assertIn('files+1', output)
+
+        with patch.object(lsync, 'CHUNK_SIZE', chunk_size), \
+                patch.object(lsync, '_copy_chunk', side_effect=AssertionError('unnecessary chunk copy')), \
+                patch.object(lsync.shutil, 'copyfile', side_effect=AssertionError('unnecessary copy')):
+            code, output, errors = self.run_sync(jobs=4)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('files+0', output)
+
+    def test_exact_chunk_size_file_does_not_chunk(self):
+        chunk_size = 1024
+        payload = b'a' * chunk_size
+        (self.src / 'exact.bin').write_bytes(payload)
+        with patch.object(lsync, 'CHUNK_SIZE', chunk_size), \
+                patch.object(lsync, '_copy_chunk', side_effect=AssertionError('should not chunk')):
+            code, _, errors = self.run_sync()
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual((self.dst / 'exact.bin').read_bytes(), payload)
+
+    def test_large_file_chunks_run_in_parallel_and_respect_jobs_limit(self):
+        chunk_size = 1024
+        payload_a = bytes((i * 13) % 256 for i in range(chunk_size * 4 + 17))
+        payload_b = bytes((i * 29 + 3) % 256 for i in range(chunk_size * 3 + 9))
+        (self.src / 'a.bin').write_bytes(payload_a)
+
+        # Verify a single large file fans out chunks in parallel and respects -j=2.
+        barrier = threading.Barrier(2, timeout=5)
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        barrier_hits = 0
+        real_copy_chunk = lsync._copy_chunk
+
+        def tracked_chunk(src_path, dst_path, offset, length):
+            nonlocal active, max_active, barrier_hits
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                hit_barrier = barrier_hits < 2
+                if hit_barrier:
+                    barrier_hits += 1
+            try:
+                if hit_barrier:
+                    barrier.wait()
+                time.sleep(0.01)
+                return real_copy_chunk(src_path, dst_path, offset, length)
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch.object(lsync, 'CHUNK_SIZE', chunk_size), \
+                patch.object(lsync, '_copy_chunk', side_effect=tracked_chunk):
+            code, _, errors = self.run_sync(jobs=2)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual((self.dst / 'a.bin').read_bytes(), payload_a)
+        self.assertEqual(max_active, 2)
+
+        # Verify multiple large files with -j=1 do not deadlock and stay bounded to 1.
+        (self.src / 'b.bin').write_bytes(payload_b)
+        (self.dst / 'a.bin').unlink()
+        active = max_active = 0
+
+        def serial_tracked_chunk(src_path, dst_path, offset, length):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                return real_copy_chunk(src_path, dst_path, offset, length)
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch.object(lsync, 'CHUNK_SIZE', chunk_size), \
+                patch.object(lsync, '_copy_chunk', side_effect=serial_tracked_chunk):
+            code, _, errors = self.run_sync(jobs=1)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual((self.dst / 'a.bin').read_bytes(), payload_a)
+        self.assertEqual((self.dst / 'b.bin').read_bytes(), payload_b)
+        self.assertEqual(max_active, 1)
+
+    def test_large_file_chunk_failure_blocks_delete_and_skips_metadata(self):
+        chunk_size = 1024
+        src_file = self.src / 'big.bin'
+        src_file.write_bytes(b'z' * (chunk_size * 3))
+        old_ts = 1_600_000_000_000_000_000
+        os.utime(src_file, ns=(old_ts, old_ts))
+        (self.dst / 'extra').write_text('keep')
+        real_copy_chunk = lsync._copy_chunk
+
+        def failing_chunk(src_path, dst_path, offset, length):
+            if offset == chunk_size:
+                raise OSError('chunk boom')
+            return real_copy_chunk(src_path, dst_path, offset, length)
+
+        with patch.object(lsync, 'CHUNK_SIZE', chunk_size), \
+                patch.object(lsync, '_copy_chunk', side_effect=failing_chunk):
+            code, output, errors = self.run_sync('--delete', jobs=2)
+        self.assertEqual(code, 1)
+        self.assertIn('chunk boom', errors)
+        self.assertIn('delete skipped', errors)
+        self.assertIn('files+0', output)
+        self.assertTrue((self.dst / 'extra').exists())
+        self.assertNotEqual((self.dst / 'big.bin').stat().st_mtime_ns, old_ts)
+
+    def test_copy_chunk_fallback_when_copy_file_range_unsupported(self):
+        chunk_size = 1024
+        payload = bytes((i * 17 + 5) % 256 for i in range(chunk_size * 2 + 511))
+        (self.src / 'fallback.bin').write_bytes(payload)
+        with patch.object(lsync, 'CHUNK_SIZE', chunk_size), \
+                patch.object(lsync, '_IO_BUF_SIZE', 256), \
+                patch.object(lsync.os, 'copy_file_range', side_effect=OSError(errno.EXDEV, 'cross-device')):
+            code, _, errors = self.run_sync(jobs=2)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual((self.dst / 'fallback.bin').read_bytes(), payload)
+
+    def test_no_chunked_copy_flag_disables_chunking(self):
+        chunk_size = 1024
+        payload = bytes((i * 19 + 1) % 256 for i in range(chunk_size * 3 + 11))
+        (self.src / 'big.bin').write_bytes(payload)
+        with patch.object(lsync, 'CHUNK_SIZE', chunk_size), \
+                patch.object(lsync, '_copy_chunk', side_effect=AssertionError('chunked copy should be disabled')):
+            code, _, errors = self.run_sync('--no-chunked-copy', jobs=2)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual((self.dst / 'big.bin').read_bytes(), payload)
+
+        # Explicit --chunked-copy enables chunked copying.
+        (self.dst / 'big.bin').unlink()
+        with patch.object(lsync, 'CHUNK_SIZE', chunk_size), \
+                patch.object(lsync.shutil, 'copyfile', side_effect=AssertionError('expected chunked copy')):
+            code, _, errors = self.run_sync('--chunked-copy', jobs=2)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual((self.dst / 'big.bin').read_bytes(), payload)
 
 
 if __name__ == '__main__':
