@@ -14,7 +14,7 @@ Usage:
 
 Options:
     --delete            Remove paths in DST that don't exist in SRC.
-    --jobs N            Worker threads for scan and copy (default: 16).
+    --jobs N            Scan threads and copy processes (default: 16).
     --mtime-tolerance-ms N
                         Mtime tolerance in milliseconds (default: 0, exact match).
     --dry-run           Show planned operations without touching disk.
@@ -40,7 +40,7 @@ import stat
 import sys
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -181,25 +181,89 @@ class Stats:
             self.errors.append(msg)
 
 
-def _apply_meta(path: str, e: Entry, follow_symlinks: bool, stats: Stats) -> None:
+def _apply_meta(path: str, e: Entry, follow_symlinks: bool) -> list[str]:
+    errors: list[str] = []
     try:
         os.chown(path, e.uid, e.gid, follow_symlinks=follow_symlinks)
     except PermissionError:
         pass  # need root for uid; ignore quietly to avoid log spam
     except OSError as ex:
-        stats.err(f"chown {path}: {ex}")
+        errors.append(f"chown {path}: {ex}")
 
     if not (follow_symlinks is False and stat.S_ISLNK(e.mode)):
         # Linux symlinks have no meaningful permission bits; skip chmod on them
         try:
             os.chmod(path, stat.S_IMODE(e.mode), follow_symlinks=follow_symlinks)
         except OSError as ex:
-            stats.err(f"chmod {path}: {ex}")
+            errors.append(f"chmod {path}: {ex}")
 
     try:
         os.utime(path, ns=(e.mtime_ns, e.mtime_ns), follow_symlinks=follow_symlinks)
     except OSError as ex:
-        stats.err(f"utime {path}: {ex}")
+        errors.append(f"utime {path}: {ex}")
+
+    return errors
+
+
+@dataclass(slots=True)
+class CopyOutcome:
+    message: str = ''
+    files_copied: int = 0
+    bytes_copied: int = 0
+    links_created: int = 0
+    metaonly: int = 0
+    errors: tuple[str, ...] = ()
+
+
+def copy_entry(
+    src: str,
+    dst: str,
+    rel: str,
+    entry: Entry,
+    tolerance_ns: int,
+    dry_run: bool,
+) -> CopyOutcome:
+    """Copy or refresh one entry. Runs in a process-pool worker, so it reports
+    logs and counters instead of touching shared state."""
+    try:
+        dst_path = os.path.join(dst, rel)
+        is_file = entry.kind == 'file'
+        try:
+            dst_st = os.lstat(dst_path)
+        except (FileNotFoundError, NotADirectoryError):
+            dst_st = None
+        unchanged = False
+        if dst_st is not None:
+            if stat.S_ISDIR(dst_st.st_mode):
+                return CopyOutcome(errors=(f"type collision (src={entry.kind}, dst=dir), skipped: {rel}",))
+            if is_file and stat.S_ISREG(dst_st.st_mode):
+                delta_ns = abs(entry.mtime_ns - dst_st.st_mtime_ns)
+                unchanged = entry.size == dst_st.st_size and (delta_ns == 0 or delta_ns < tolerance_ns)
+            elif not is_file and stat.S_ISLNK(dst_st.st_mode):
+                unchanged = os.readlink(dst_path) == entry.link_target
+            if unchanged:
+                if (entry.mode, entry.uid, entry.gid) == (dst_st.st_mode, dst_st.st_uid, dst_st.st_gid):
+                    return CopyOutcome()
+                if dry_run:
+                    return CopyOutcome(message=f"meta    {rel}")
+                meta_errors = _apply_meta(dst_path, entry, follow_symlinks=is_file)
+                return CopyOutcome(message=f"meta    {rel}", metaonly=1, errors=tuple(meta_errors))
+        message = f"copy    {rel}  ({entry.size} bytes)" if is_file else f"symlink {rel} -> {entry.link_target}"
+        if dry_run:
+            return CopyOutcome(message=message)
+        # All mutations, including removal of a destination symlink, follow the dry-run check.
+        if dst_st is not None and (not is_file or not stat.S_ISREG(dst_st.st_mode)):
+            os.unlink(dst_path)
+        if is_file:
+            shutil.copyfile(os.path.join(src, rel), dst_path)
+            copied_size = os.path.getsize(dst_path)
+            meta_errors = _apply_meta(dst_path, entry, follow_symlinks=True)
+            return CopyOutcome(message=message, files_copied=1, bytes_copied=copied_size, errors=tuple(meta_errors))
+        os.symlink(entry.link_target, dst_path)
+        meta_errors = _apply_meta(dst_path, entry, follow_symlinks=False)
+        return CopyOutcome(message=message, links_created=1, errors=tuple(meta_errors))
+    except Exception as ex:
+        return CopyOutcome(errors=(f"{entry.kind} {rel}: {ex}",))
 
 
 def sync_pipeline(
@@ -238,61 +302,31 @@ def sync_pipeline(
         except OSError as ex:
             stats.err(f"mkdir {rel}: {ex}")
 
-    def copy_entry(rel: str, entry: Entry) -> None:
-        # Capture worker exceptions here so executor shutdown cannot hide failures.
+    def record_copy(future, rel: str, entry: Entry) -> None:
+        # Runs in the parent process; worker exceptions surface via future.result().
         try:
-            dst_path = os.path.join(dst, rel)
-            is_file = entry.kind == 'file'
-            try:
-                dst_st = os.lstat(dst_path)
-            except (FileNotFoundError, NotADirectoryError):
-                dst_st = None
-            unchanged = False
-            if dst_st is not None:
-                if stat.S_ISDIR(dst_st.st_mode):
-                    stats.err(f"type collision (src={entry.kind}, dst=dir), skipped: {rel}")
-                    return
-                if is_file and stat.S_ISREG(dst_st.st_mode):
-                    delta_ns = abs(entry.mtime_ns - dst_st.st_mtime_ns)
-                    unchanged = entry.size == dst_st.st_size and (delta_ns == 0 or delta_ns < tolerance_ns)
-                elif not is_file and stat.S_ISLNK(dst_st.st_mode):
-                    unchanged = os.readlink(dst_path) == entry.link_target
-                if unchanged:
-                    if (entry.mode, entry.uid, entry.gid) == (dst_st.st_mode, dst_st.st_uid, dst_st.st_gid):
-                        return
-                    log(f"meta    {rel}")
-                    if not dry_run:
-                        _apply_meta(dst_path, entry, follow_symlinks=is_file, stats=stats)
-                        with stats.lock:
-                            stats.metaonly += 1
-                    return
-            log(f"copy    {rel}  ({entry.size} bytes)" if is_file else f"symlink {rel} -> {entry.link_target}")
-            if dry_run:
-                return
-            # All mutations, including removal of a destination symlink, follow the dry-run check.
-            if dst_st is not None and (not is_file or not stat.S_ISREG(dst_st.st_mode)):
-                os.unlink(dst_path)
-            if is_file:
-                shutil.copyfile(os.path.join(src, rel), dst_path)
-                copied_size = os.path.getsize(dst_path)
-                with stats.lock:
-                    stats.files_copied += 1
-                    stats.bytes_copied += copied_size
-            else:
-                os.symlink(entry.link_target, dst_path)
-                with stats.lock:
-                    stats.links_created += 1
-            _apply_meta(dst_path, entry, follow_symlinks=is_file, stats=stats)
+            outcome = future.result()
         except Exception as ex:
             stats.err(f"{entry.kind} {rel}: {ex}")
+            return
+        if outcome.message:
+            log(outcome.message)
+        with stats.lock:
+            stats.files_copied += outcome.files_copied
+            stats.bytes_copied += outcome.bytes_copied
+            stats.links_created += outcome.links_created
+            stats.metaonly += outcome.metaonly
+        for error in outcome.errors:
+            stats.err(error)
 
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='copy') as copy_pool:
+    with ProcessPoolExecutor(max_workers=workers) as copy_pool:
 
         def on_entry(rel: str, entry: Entry) -> None:
             if entry.kind == 'dir':
                 ensure_dir(rel, entry)
             else:
-                copy_pool.submit(copy_entry, rel, entry)
+                future = copy_pool.submit(copy_entry, src, dst, rel, entry, tolerance_ns, dry_run)
+                future.add_done_callback(lambda f, rel=rel, entry=entry: record_copy(f, rel, entry))
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix='scan-dst') as dst_pool:
             dst_future = (dst_pool.submit(scan_tree, dst, workers, stats, exclude) if delete and os.path.isdir(dst) else None)
@@ -326,7 +360,8 @@ def sync_pipeline(
         if dry_run:
             log(f"dirmeta {rel or '.'}/")
         else:
-            _apply_meta(os.path.join(dst, rel), entry, follow_symlinks=True, stats=stats)
+            for error in _apply_meta(os.path.join(dst, rel), entry, follow_symlinks=True):
+                stats.err(error)
 
     return stats, len(src_map), len(dst_map)
 
@@ -349,7 +384,7 @@ def main() -> int:
     ap.add_argument('--delete', action='store_true', help='remove dst paths missing in src')
     ap.add_argument('--exclude', action='append', default=[], metavar='PATTERN', help='exclude paths matching PATTERN (rsync-like; repeatable)')
     ap.add_argument('--exclude-from', metavar='FILE', help='read exclude patterns from FILE (one per line; # comments OK)')
-    ap.add_argument('--jobs', '-j', type=int, default=16, help='worker threads (default 16)')
+    ap.add_argument('--jobs', '-j', type=int, default=16, help='scan threads / copy processes (default 16)')
     ap.add_argument('--mtime-tolerance-ms', type=int, default=0, metavar='N', help='mtime tolerance in milliseconds; positive limits are exclusive (default 0: exact match)')
     ap.add_argument('--dry-run', '-n', action='store_true')
     ap.add_argument('--verbose', '-v', action='store_true')

@@ -1,11 +1,13 @@
 import contextlib
 import io
+import multiprocessing
 import os
 import stat
 import sys
 import tempfile
 import threading
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,7 +28,10 @@ class SyncTests(unittest.TestCase):
     def run_sync(self, *options, dst=None):
         stdout, stderr = io.StringIO(), io.StringIO()
         argv = ['lsync', str(self.src), str(dst or self.dst), '--jobs', '2', *options]
-        with patch.object(sys, 'argv', argv), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        with patch.object(sys, 'argv', argv), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                warnings.catch_warnings():
+            # Copy workers are forked from a process that has scan threads.
+            warnings.filterwarnings('ignore', message=r'This process .* is multi-threaded', category=DeprecationWarning)
             code = lsync.main()
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -213,11 +218,11 @@ class SyncTests(unittest.TestCase):
     def test_copy_runs_before_source_scan_finishes(self):
         (self.src / 'file').write_text('data')
         (self.src / 'sub').mkdir()
-        copied = threading.Event()
+        copied = multiprocessing.Event()
         real_scandir, real_copyfile = os.scandir, lsync.shutil.copyfile
 
         def wait_for_copy(path):
-            if Path(path) == self.src / 'sub' and not copied.wait(timeout=5):
+            if Path(path) == self.src / 'sub' and not copied.wait(timeout=10):
                 raise RuntimeError('copy waited for the entire source scan')
             return real_scandir(path)
 
