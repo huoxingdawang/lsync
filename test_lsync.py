@@ -25,9 +25,9 @@ class SyncTests(unittest.TestCase):
         self.src.mkdir()
         self.dst.mkdir()
 
-    def run_sync(self, *options, dst=None, jobs=2):
+    def run_sync(self, *options, src=None, dst=None, jobs=2):
         stdout, stderr = io.StringIO(), io.StringIO()
-        argv = ['lsync', str(self.src), str(dst or self.dst), '--jobs', str(jobs), *options]
+        argv = ['lsync', str(src or self.src), str(dst or self.dst), '--jobs', str(jobs), *options]
         with patch.object(sys, 'argv', argv), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = lsync.main()
         return code, stdout.getvalue(), stderr.getvalue()
@@ -392,6 +392,70 @@ class SyncTests(unittest.TestCase):
             code, _, errors = self.run_sync('--chunked-copy', jobs=2)
         self.assertEqual((code, errors), (0, ''))
         self.assertEqual((self.dst / 'big.bin').read_bytes(), payload)
+
+    def test_single_file_sync_to_file_nested_dir_and_repeat(self):
+        src_file = self.src / 'data.bin'
+        src_file.write_bytes(b'hello\0world')
+        src_file.chmod(0o640)
+        timestamp = 1_700_000_000_123_456_789
+        os.utime(src_file, ns=(timestamp, timestamp))
+
+        # Copy to a new file path with missing parent directory.
+        dst_file = self.root / 'nested' / 'renamed.bin'
+        code, output, errors = self.run_sync(src=src_file, dst=dst_file)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual(dst_file.read_bytes(), b'hello\0world')
+        self.assertEqual(stat.S_IMODE(dst_file.stat().st_mode), 0o640)
+        self.assertEqual(dst_file.stat().st_mtime_ns, timestamp)
+        self.assertIn('files+1', output)
+
+        # Repeating skips copy when size, mtime, and metadata match.
+        with patch.object(lsync.shutil, 'copyfile', side_effect=AssertionError('unnecessary copy')):
+            code, output, errors = self.run_sync(src=src_file, dst=dst_file)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('files+0', output)
+
+        # Existing directory or trailing-slash directory receives basename of src.
+        code, _, errors = self.run_sync(src=src_file, dst=self.dst)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual((self.dst / 'data.bin').read_bytes(), b'hello\0world')
+
+        trailing_dir = f"{self.root / 'newdir'}/"
+        code, _, errors = self.run_sync(src=src_file, dst=trailing_dir)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual((self.root / 'newdir' / 'data.bin').read_bytes(), b'hello\0world')
+
+    def test_single_large_file_chunked_copy_symlink_dry_run_and_missing(self):
+        chunk_size = 1024
+        payload = bytes((i * 23 + 9) % 256 for i in range(chunk_size * 3 + 77))
+        big = self.src / 'big.bin'
+        big.write_bytes(payload)
+        dst_big = self.dst / 'out.bin'
+        with patch.object(lsync, 'CHUNK_SIZE', chunk_size), \
+                patch.object(lsync.shutil, 'copyfile', side_effect=AssertionError('expected chunked copy')):
+            code, _, errors = self.run_sync(src=big, dst=dst_big, jobs=2)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual(dst_big.read_bytes(), payload)
+
+        # Single symlink is copied as a symlink without following target.
+        src_link = self.src / 'mylink'
+        src_link.symlink_to('missing-target')
+        dst_link = self.dst / 'copied-link'
+        code, _, errors = self.run_sync(src=src_link, dst=dst_link)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual(os.readlink(dst_link), 'missing-target')
+
+        # Dry-run does not create missing parent directory or target file.
+        dry_dst = self.root / 'no-create' / 'out.bin'
+        code, output, errors = self.run_sync('--dry-run', src=big, dst=dry_dst)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertFalse(dry_dst.parent.exists())
+        self.assertIn('copy    out.bin', output)
+
+        # Missing source exits with code 2.
+        code, _, errors = self.run_sync(src=self.root / 'does-not-exist', dst=self.dst / 'x')
+        self.assertEqual(code, 2)
+        self.assertIn('does-not-exist', errors)
 
 
 if __name__ == '__main__':

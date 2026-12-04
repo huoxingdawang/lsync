@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-lsync — local rsync-like folder sync.
+lsync — local rsync-like folder/file sync.
 
 Mirrors a subset of `rsync -a`:
-  - recursive
+  - supports both directories (recursive) and single files/symlinks
   - preserves mode / uid / gid / mtime
   - handles regular files, directories, symlinks (no special files, no hardlinks)
   - parallel scan AND parallel threaded copy (files >128 MiB copied in parallel 128 MiB chunks)
@@ -192,38 +192,36 @@ def _apply_meta(path: str, e: Entry, follow_symlinks: bool, stats: Stats) -> Non
 
 def _copy_chunk(src_path: str, dst_path: str, offset: int, length: int) -> int:
     """Copy [offset, offset + length) from src_path to dst_path; return bytes copied."""
-    copied = 0
-    use_cfr = hasattr(os, 'copy_file_range')
-    src_fd = os.open(src_path, os.O_RDONLY)
+    copied, use_cfr = 0, hasattr(os, 'copy_file_range')
+    src_fd, dst_fd = os.open(src_path, os.O_RDONLY), -1
     try:
         dst_fd = os.open(dst_path, os.O_WRONLY)
-        try:
-            while copied < length:
-                pos, rem = offset + copied, length - copied
-                if use_cfr:
-                    try:
-                        n = os.copy_file_range(src_fd, dst_fd, rem, offset_src=pos, offset_dst=pos)
-                    except OSError as ex:
-                        if ex.errno not in (errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
-                            raise
-                        use_cfr = False
-                        continue
-                    if n == 0:
-                        break
-                    copied += n
-                else:
-                    buf = os.pread(src_fd, min(rem, _IO_BUF_SIZE), pos)
-                    if not buf:
-                        break
-                    view = memoryview(buf)
-                    while view:
-                        n = os.pwrite(dst_fd, view, pos)
-                        pos += n
-                        copied += n
-                        view = view[n:]
-        finally:
-            os.close(dst_fd)
+        while copied < length:
+            pos, rem = offset + copied, length - copied
+            if use_cfr:
+                try:
+                    n = os.copy_file_range(src_fd, dst_fd, rem, offset_src=pos, offset_dst=pos)
+                except OSError as ex:
+                    if ex.errno not in (errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                        raise
+                    use_cfr = False
+                    continue
+                if n == 0:
+                    break
+                copied += n
+                continue
+            buf = os.pread(src_fd, min(rem, _IO_BUF_SIZE), pos)
+            if not buf:
+                break
+            view = memoryview(buf)
+            while view:
+                n = os.pwrite(dst_fd, view, pos)
+                pos += n
+                copied += n
+                view = view[n:]
     finally:
+        if dst_fd >= 0:
+            os.close(dst_fd)
         os.close(src_fd)
     return copied
 
@@ -239,10 +237,12 @@ def sync_pipeline(
     quiet: bool,
     mtime_tolerance_ms: int = 0,
     chunked_copy: bool = True,
+    src_entry: Entry | None = None,
 ) -> tuple[Stats, int, int]:
-    """Scan both trees concurrently, copy as entries arrive, then delete and restore metadata."""
+    """Scan both trees concurrently (or copy a single entry), then delete and restore metadata."""
     stats = Stats()
     tolerance_ns = mtime_tolerance_ms * 1_000_000
+    is_dir_src = src_entry is None or src_entry.kind == 'dir'
 
     def log(msg: str) -> None:
         if (verbose or dry_run) and not quiet:
@@ -323,9 +323,8 @@ def sync_pipeline(
                 submit_copy(run_chunk, offset, min(CHUNK_SIZE, size - offset))
             run_chunk(0, CHUNK_SIZE)
 
-        def copy_entry(rel: str, entry: Entry) -> None:
+        def copy_entry(src_path: str, dst_path: str, label: str, entry: Entry) -> None:
             try:
-                dst_path = os.path.join(dst, rel)
                 is_file = entry.kind == 'file'
                 try:
                     dst_st = os.lstat(dst_path)
@@ -334,7 +333,7 @@ def sync_pipeline(
                 unchanged = False
                 if dst_st is not None:
                     if stat.S_ISDIR(dst_st.st_mode):
-                        stats.err(f"type collision (src={entry.kind}, dst=dir), skipped: {rel}")
+                        stats.err(f"type collision (src={entry.kind}, dst=dir), skipped: {label}")
                         return
                     if is_file and stat.S_ISREG(dst_st.st_mode):
                         delta_ns = abs(entry.mtime_ns - dst_st.st_mtime_ns)
@@ -344,24 +343,23 @@ def sync_pipeline(
                     if unchanged:
                         if (entry.mode, entry.uid, entry.gid) == (dst_st.st_mode, dst_st.st_uid, dst_st.st_gid):
                             return
-                        log(f"meta    {rel}")
+                        log(f"meta    {label}")
                         if not dry_run:
                             _apply_meta(dst_path, entry, follow_symlinks=is_file, stats=stats)
                             with stats.lock:
                                 stats.metaonly += 1
                         return
-                log(f"copy    {rel}  ({entry.size} bytes)" if is_file else f"symlink {rel} -> {entry.link_target}")
+                log(f"copy    {label}  ({entry.size} bytes)" if is_file else f"symlink {label} -> {entry.link_target}")
                 if dry_run:
                     return
                 if dst_st is not None and (not is_file or not stat.S_ISREG(dst_st.st_mode)):
                     os.unlink(dst_path)
                 if is_file:
-                    src_path = os.path.join(src, rel)
                     if chunked_copy and entry.size > CHUNK_SIZE:
                         with open(src_path, 'rb') as f:
                             size = os.fstat(f.fileno()).st_size
                         if size > CHUNK_SIZE:
-                            copy_file_chunked(src_path, dst_path, rel, entry, size)
+                            copy_file_chunked(src_path, dst_path, label, entry, size)
                             return
                     shutil.copyfile(src_path, dst_path)
                     finish_file(dst_path, entry, os.path.getsize(dst_path))
@@ -372,38 +370,44 @@ def sync_pipeline(
                         stats.links_created += 1
                     _apply_meta(dst_path, entry, follow_symlinks=False, stats=stats)
             except Exception as ex:
-                stats.err(f"{entry.kind} {rel}: {ex}")
+                stats.err(f"{entry.kind} {label}: {ex}")
 
         def on_entry(rel: str, entry: Entry) -> None:
             if entry.kind == 'dir':
                 ensure_dir(rel, entry)
             else:
-                submit_copy(copy_entry, rel, entry)
+                submit_copy(copy_entry, os.path.join(src, rel), os.path.join(dst, rel), rel, entry)
 
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='scan-dst') as dst_pool:
-            dst_future = dst_pool.submit(scan_tree, dst, workers, stats, exclude) if delete and os.path.isdir(dst) else None
-            src_map = scan_tree(src, workers, stats, exclude, on_entry)
-            dst_map = dst_future.result() if dst_future is not None else {}
+        if is_dir_src:
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='scan-dst') as dst_pool:
+                dst_future = dst_pool.submit(scan_tree, dst, workers, stats, exclude) if delete and os.path.isdir(dst) else None
+                src_map = scan_tree(src, workers, stats, exclude, on_entry)
+                dst_map = dst_future.result() if dst_future is not None else {}
+        else:
+            assert src_entry is not None
+            src_map, dst_map = {'': src_entry}, {}
+            submit_copy(copy_entry, src, dst, os.path.basename(dst), src_entry)
 
         # Wait for all file and chunk tasks while copy_pool can still accept chunk submissions.
         with done:
             done.wait_for(lambda: pending == 0)
 
-    if delete and stats.errors:
-        stats.err("delete skipped because scanning or copying failed")
-    elif delete:
-        deletes = [(rel, e) for rel, e in dst_map.items() if rel and rel not in src_map]
-        deletes.sort(key=lambda item: item[0].count('/'), reverse=True)
-        for rel, entry in deletes:
-            target = os.path.join(dst, rel)
-            log(f"delete  {rel}{'/' if entry.kind == 'dir' else ''}")
-            if dry_run:
-                continue
-            try:
-                (os.rmdir if entry.kind == 'dir' else os.unlink)(target)
-                stats.deleted += 1
-            except OSError as ex:
-                stats.err(f"delete {rel}: {ex}")
+    if delete and is_dir_src:
+        if stats.errors:
+            stats.err("delete skipped because scanning or copying failed")
+        else:
+            deletes = [(rel, e) for rel, e in dst_map.items() if rel and rel not in src_map]
+            deletes.sort(key=lambda item: item[0].count('/'), reverse=True)
+            for rel, entry in deletes:
+                target = os.path.join(dst, rel)
+                log(f"delete  {rel}{'/' if entry.kind == 'dir' else ''}")
+                if dry_run:
+                    continue
+                try:
+                    (os.rmdir if entry.kind == 'dir' else os.unlink)(target)
+                    stats.deleted += 1
+                except OSError as ex:
+                    stats.err(f"delete {rel}: {ex}")
 
     # Restore directory metadata after all child mutations, deepest first and root last.
     dirs_meta = [(rel, e) for rel, e in src_map.items() if e.kind == 'dir']
@@ -458,15 +462,27 @@ def main() -> int:
     src = os.path.abspath(args.src)
     dst = os.path.abspath(args.dst)
 
-    if not os.path.isdir(src):
-        print(f"lsync: source is not a directory: {src}", file=sys.stderr)
+    try:
+        src_entry = _make_entry(os.lstat(src), src)
+    except OSError as ex:
+        print(f"lsync: {src}: {ex}", file=sys.stderr)
+        return 2
+    if src_entry is None:
+        print(f"lsync: unsupported source type: {src}", file=sys.stderr)
         return 2
 
-    if not os.path.exists(dst):
+    if src_entry.kind == 'dir':
+        mk_dir = dst
+    else:
+        if args.dst.endswith('/') or os.path.isdir(dst):
+            dst = os.path.join(dst, os.path.basename(src))
+        mk_dir = os.path.dirname(dst)
+
+    if mk_dir and not os.path.exists(mk_dir):
         if not args.dry_run:
-            os.makedirs(dst, exist_ok=True)
+            os.makedirs(mk_dir, exist_ok=True)
         elif not args.quiet:
-            print(f"mkdir   {dst} (dst root)")
+            print(f"mkdir   {mk_dir}")
 
     if not args.quiet:
         print(f"==> sync (pipelined; {args.jobs} workers per stage)")
@@ -482,6 +498,7 @@ def main() -> int:
         quiet=args.quiet,
         mtime_tolerance_ms=args.mtime_tolerance_ms,
         chunked_copy=args.chunked_copy,
+        src_entry=src_entry,
     )
     elapsed = time.monotonic() - t0
 
