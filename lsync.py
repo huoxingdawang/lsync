@@ -485,7 +485,7 @@ def main() -> int:
             print(f"mkdir   {mk_dir}")
 
     if not args.quiet:
-        print(f"==> sync (pipelined; {args.jobs} workers per stage)")
+        print(f"==> sync {src} -> {dst} ({args.jobs} workers per stage)")
     t0 = time.monotonic()
     stats, src_count, dst_count = sync_pipeline(
         src,
@@ -508,6 +508,7 @@ def main() -> int:
     if not args.quiet:
         print(
             f"==> done in {elapsed:.2f}s: "
+            f"{src} -> {dst} | "
             f"src={src_count} dst={dst_count} | "
             f"dirs+{stats.dirs_created} files+{stats.files_copied} "
             f"({human_bytes(stats.bytes_copied)}) links+{stats.links_created} "
